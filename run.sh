@@ -19,7 +19,7 @@ WATCHDOG_DISABLED_FILE="/run/xray-standalone-watchdog.disabled"
 WATCHDOG_DISABLED_CONFIG="/etc/xray-standalone/watchdog.disabled"
 WATCHDOG_INTERVAL_CONFIG="/etc/xray-standalone/watchdog.interval"
 WATCHDOG_LOG_FILE="/var/log/xray-standalone/watchdog.log"
-WATCHDOG_DEFAULT_INTERVAL=40
+WATCHDOG_DEFAULT_INTERVAL=30
 XRAY_API_DEFAULT_PORT=62789
 XRAY_API_TAG="r-ui-api"
 API_CONFIG_CHANGED="n"
@@ -725,7 +725,10 @@ watchdog_loop_stop() {
     local actual_start=""
     local attempt=0
 
-    if ! read -r recorded_pid recorded_start < "$WATCHDOG_LOOP_PID_FILE" 2>/dev/null || \
+    if [[ ! -e "$WATCHDOG_LOOP_PID_FILE" ]]; then
+        return 0
+    fi
+    if ! read -r recorded_pid recorded_start 2>/dev/null < "$WATCHDOG_LOOP_PID_FILE" || \
         [[ ! "$recorded_pid" =~ ^[1-9][0-9]*$ || ! "$recorded_start" =~ ^[0-9]+$ ]]; then
         rm -f "$WATCHDOG_LOOP_PID_FILE"
         return 0
@@ -2176,7 +2179,7 @@ configure_service() {
         return 1
     }
     watchdog_install "$WATCHDOG_DEFAULT_INTERVAL" || {
-        print_error "Xray 已启动，但每 40 秒 API 健康检测未能配置"
+        print_error "Xray 已启动，但每 30 秒 API 健康检测未能配置"
         return 1
     }
     print_info "Xray 服务已启动并设置为开机启动"
