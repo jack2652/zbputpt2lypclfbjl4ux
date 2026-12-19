@@ -15,14 +15,17 @@ WATCHDOG_LOOP_LOCK_FILE="/run/lock/xray-standalone-watchdog-loop.lock"
 WATCHDOG_LOOP_PID_FILE="/run/xray-standalone-watchdog-loop.pid"
 WATCHDOG_PAUSED_FILE="/run/xray-standalone-watchdog.paused"
 WATCHDOG_COOLDOWN_FILE="/run/xray-standalone-watchdog.cooldown"
+WATCHDOG_FAILURE_FILE="/run/xray-standalone-watchdog.failures"
 WATCHDOG_DISABLED_FILE="/run/xray-standalone-watchdog.disabled"
 WATCHDOG_DISABLED_CONFIG="/etc/xray-standalone/watchdog.disabled"
 WATCHDOG_INTERVAL_CONFIG="/etc/xray-standalone/watchdog.interval"
 WATCHDOG_LOG_FILE="/var/log/xray-standalone/watchdog.log"
 WATCHDOG_DEFAULT_INTERVAL=30
+WATCHDOG_FAILURE_LIMIT=3
 XRAY_API_DEFAULT_PORT=62789
 XRAY_API_TAG="r-ui-api"
 API_CONFIG_CHANGED="n"
+XRAY_API_ERROR=""
 SCRIPT_URL="https://raw.githubusercontent.com/jack2652/zbputpt2lypclfbjl4ux/main/run.sh"
 SERVICE_MANAGER=""
 DISTRO=""
@@ -427,7 +430,7 @@ service_disable() {
 
 service_start() {
     ensure_service_definition || return 1
-    rm -f "$WATCHDOG_PAUSED_FILE"
+    rm -f "$WATCHDOG_PAUSED_FILE" "$WATCHDOG_FAILURE_FILE"
     case "$SERVICE_MANAGER" in
         systemd) service_manager_command systemctl start "$SERVICE_NAME.service" ;;
         openrc) service_manager_command rc-service "$SERVICE_NAME" start ;;
@@ -438,6 +441,7 @@ service_start() {
 service_stop() {
     ensure_service_definition || return 1
     : > "$WATCHDOG_PAUSED_FILE" || return 1
+    rm -f "$WATCHDOG_FAILURE_FILE"
     case "$SERVICE_MANAGER" in
         systemd) service_manager_command systemctl stop "$SERVICE_NAME.service" ;;
         openrc) service_manager_command rc-service "$SERVICE_NAME" stop ;;
@@ -450,7 +454,7 @@ service_stop() {
 
 service_restart() {
     ensure_service_definition || return 1
-    rm -f "$WATCHDOG_PAUSED_FILE"
+    rm -f "$WATCHDOG_PAUSED_FILE" "$WATCHDOG_FAILURE_FILE"
     case "$SERVICE_MANAGER" in
         systemd) service_manager_command systemctl restart "$SERVICE_NAME.service" ;;
         openrc) service_manager_command rc-service "$SERVICE_NAME" restart ;;
@@ -561,16 +565,42 @@ xray_api_address() {
     api_port=$(jq -er --arg tag "$api_tag" \
         '.inbounds[] | select(.tag == $tag and .protocol == "dokodemo-door") | .port | tostring | select(test("^[0-9]+$"))' \
         "$CONFIG_FILE" | head -n 1) || return 1
-    [[ "$api_port" =~ ^[0-9]+$ ]] || return 1
+    [[ "$api_port" =~ ^[0-9]+$ && ${#api_port} -le 5 ]] && \
+        (( 10#$api_port >= 1 && 10#$api_port <= 65535 )) || return 1
     printf '127.0.0.1:%s\n' "$api_port"
 }
 
 xray_api_check() {
     local api_address=""
+    local api_output=""
+    local api_status=0
 
-    api_address=$(xray_api_address) || return 1
-    [[ -x "$XRAY_BIN" ]] && command -v timeout >/dev/null 2>&1 || return 1
-    timeout 5 "$XRAY_BIN" api statsquery --server="$api_address" >/dev/null 2>&1
+    XRAY_API_ERROR=""
+    if [[ ! -x "$XRAY_BIN" ]] || ! command -v timeout >/dev/null 2>&1 || \
+        ! command -v jq >/dev/null 2>&1; then
+        XRAY_API_ERROR="缺少 Xray、timeout 或 jq 检测依赖"
+        return 2
+    fi
+    api_address=$(xray_api_address 2>/dev/null) || {
+        XRAY_API_ERROR="未找到有效的本机 API 入站配置"
+        return 2
+    }
+    # API 出站由 Xray 按 api.tag 注册，路由标签错误不能靠重启修复。
+    if ! jq -e '.api.tag as $tag
+        | ((.api.services // []) | index("StatsService") != null)
+          and any(.routing.rules[]?;
+            .outboundTag == $tag and ((.inboundTag // []) | index($tag) != null))' \
+        "$CONFIG_FILE" >/dev/null 2>&1; then
+        XRAY_API_ERROR="StatsService 或 API 路由配置不正确，请重新启用状态检测以修复"
+        return 2
+    fi
+    api_output=$(timeout -k 1 5 "$XRAY_BIN" api statsquery --server="$api_address" 2>&1 >/dev/null)
+    api_status=$?
+    (( api_status == 0 )) && return 0
+    api_output="${api_output//$'\r'/}"
+    api_output="${api_output//$'\n'/; }"
+    XRAY_API_ERROR="退出码 $api_status：${api_output:0:512}"
+    return 1
 }
 
 watchdog_check() {
@@ -578,26 +608,30 @@ watchdog_check() {
     local now=""
     local last_attempt=""
     local wait_elapsed=0
-
-    [[ -e "$WATCHDOG_PAUSED_FILE" || -e "$WATCHDOG_DISABLED_FILE" || -e "$WATCHDOG_DISABLED_CONFIG" ]] && return 0
-    if ! service_is_active && ! service_is_enabled; then
-        return 0
-    fi
-    if xray_api_check; then
-        rm -f "$WATCHDOG_COOLDOWN_FILE"
-        return 0
-    fi
+    local api_status=0
+    local failure_count=""
 
     if ! acquire_lock quiet watchdog; then
         return 0
     fi
-    [[ -e "$WATCHDOG_PAUSED_FILE" || -e "$WATCHDOG_DISABLED_FILE" || -e "$WATCHDOG_DISABLED_CONFIG" ]] && return 0
+    if [[ -e "$WATCHDOG_PAUSED_FILE" || -e "$WATCHDOG_DISABLED_FILE" || -e "$WATCHDOG_DISABLED_CONFIG" ]]; then
+        rm -f "$WATCHDOG_FAILURE_FILE"
+        return 0
+    fi
     if ! service_is_active && ! service_is_enabled; then
+        rm -f "$WATCHDOG_FAILURE_FILE"
         return 0
     fi
     if xray_api_check; then
-        rm -f "$WATCHDOG_COOLDOWN_FILE"
+        rm -f "$WATCHDOG_FAILURE_FILE"
         return 0
+    else
+        api_status=$?
+    fi
+    if (( api_status == 2 )); then
+        rm -f "$WATCHDOG_FAILURE_FILE"
+        print_warn "Xray API 检测未执行，跳过自动重启：$XRAY_API_ERROR"
+        return 2
     fi
 
     api_address=$(xray_api_address 2>/dev/null || printf '127.0.0.1:unknown')
@@ -608,7 +642,27 @@ watchdog_check() {
         return 0
     fi
 
-    print_error "Xray 本机 API $api_address 无响应，正在重启独立 Xray 服务"
+    # 每个检测周期只累计一次失败，避免短暂超时打断正常代理连接。
+    failure_count=$(cat "$WATCHDOG_FAILURE_FILE" 2>/dev/null || true)
+    [[ "$failure_count" =~ ^[0-9]$ ]] && \
+        (( failure_count <= WATCHDOG_FAILURE_LIMIT )) || failure_count=0
+    (( failure_count < WATCHDOG_FAILURE_LIMIT )) && ((failure_count += 1))
+    printf '%s\n' "$failure_count" > "$WATCHDOG_FAILURE_FILE" || return 1
+    print_warn "Xray 本机 API $api_address 检测失败（$failure_count/$WATCHDOG_FAILURE_LIMIT）：$XRAY_API_ERROR"
+    (( failure_count < WATCHDOG_FAILURE_LIMIT )) && return 0
+    if xray_api_check; then
+        rm -f "$WATCHDOG_FAILURE_FILE"
+        print_info "Xray 本机 API 复核已恢复，取消自动重启"
+        return 0
+    elif [[ $? == 2 ]]; then
+        rm -f "$WATCHDOG_FAILURE_FILE"
+        print_warn "Xray API 复核无法执行，跳过自动重启：$XRAY_API_ERROR"
+        return 2
+    fi
+
+    print_error "Xray 本机 API $api_address 连续 $WATCHDOG_FAILURE_LIMIT 个检测周期失败且复核无响应，正在重启独立 Xray 服务"
+    printf '%s\n' "$now" > "$WATCHDOG_COOLDOWN_FILE" || return 1
+    rm -f "$WATCHDOG_FAILURE_FILE"
     if ! service_restart; then
         print_error "Xray 服务重启失败"
         printf '%s\n' "$now" > "$WATCHDOG_COOLDOWN_FILE"
@@ -616,7 +670,6 @@ watchdog_check() {
     fi
     for ((wait_elapsed = 0; wait_elapsed < 3; wait_elapsed++)); do
         if xray_api_check; then
-            rm -f "$WATCHDOG_COOLDOWN_FILE"
             print_info "Xray 服务重启后本机 API 已恢复"
             return 0
         fi
@@ -631,7 +684,7 @@ watchdog_loop_cleanup() {
     local recorded_pid=""
 
     [[ -n "${WATCHDOG_LOOP_SLEEP_PID:-}" ]] && kill "$WATCHDOG_LOOP_SLEEP_PID" 2>/dev/null || true
-    if read -r recorded_pid _ < "$WATCHDOG_LOOP_PID_FILE" 2>/dev/null && \
+    if read -r recorded_pid _ 2>/dev/null < "$WATCHDOG_LOOP_PID_FILE" && \
         [[ "$recorded_pid" == "$BASHPID" ]]; then
         rm -f "$WATCHDOG_LOOP_PID_FILE"
     fi
@@ -856,19 +909,17 @@ watchdog_enable() {
     if ! watchdog_prompt_interval; then
         return 1
     fi
-    if watchdog_is_enabled; then
-        watchdog_install "$WATCHDOG_SELECTED_INTERVAL"
-        return $?
-    fi
     if [[ ! -x "$XRAY_BIN" ]]; then
         print_error "尚未安装 Xray；请先执行安装或初始化"
         return 1
     fi
-    install_dependencies || return 1
+    if ! watchdog_is_enabled; then
+        install_dependencies || return 1
+    fi
     mkdir -p "$CONFIG_DIR" "$LOG_DIR" || return 1
     ensure_api_config || return 1
     ensure_service_definition || return 1
-    if service_is_active && { [[ "$API_CONFIG_CHANGED" == "y" ]] || ! xray_api_check; }; then
+    if service_is_active && [[ "$API_CONFIG_CHANGED" == "y" ]]; then
         service_restart || {
             print_error "加载本机 API 配置失败；请检查 Xray 服务日志"
             return 1
@@ -876,6 +927,8 @@ watchdog_enable() {
     fi
     config_test || return 1
     install_manager_script || return 1
+    watchdog_loop_stop
+    rm -f "$WATCHDOG_FAILURE_FILE"
     rm -f "$WATCHDOG_DISABLED_CONFIG" "$WATCHDOG_DISABLED_FILE"
     if ! watchdog_install "$WATCHDOG_SELECTED_INTERVAL"; then
         : > "$WATCHDOG_DISABLED_CONFIG" || true
@@ -901,7 +954,7 @@ watchdog_disable() {
     }
     : > "$WATCHDOG_DISABLED_FILE" || true
     watchdog_loop_stop
-    rm -f "$WATCHDOG_COOLDOWN_FILE"
+    rm -f "$WATCHDOG_COOLDOWN_FILE" "$WATCHDOG_FAILURE_FILE"
     print_info "Xray API 健康检测已取消，重启后也不会自动运行"
 }
 
@@ -932,7 +985,7 @@ make_default_config() {
           api:{tag:$tag,services:["StatsService"]},
           inbounds:[{tag:$tag,listen:"127.0.0.1",port:$port,protocol:"dokodemo-door",settings:{address:"127.0.0.1"}}],
           outbounds:[{protocol:"freedom",tag:"direct"}],
-          routing:{rules:[{type:"field",inboundTag:[$tag],outboundTag:"api"}]}}' \
+          routing:{rules:[{type:"field",inboundTag:[$tag],outboundTag:$tag}]}}' \
         > "$CONFIG_FILE"
     chmod 0600 "$CONFIG_FILE"
 }
@@ -979,7 +1032,7 @@ ensure_api_config() {
         fi
     fi
 
-    api_rule=$(jq -cn --arg tag "$api_tag" '{type:"field",inboundTag:[$tag],outboundTag:"api"}')
+    api_rule=$(jq -cn --arg tag "$api_tag" '{type:"field",inboundTag:[$tag],outboundTag:$tag}')
     candidate_dir=$(mktemp -d "$CONFIG_DIR/.api-config.XXXXXX") || return 1
     candidate="$candidate_dir/config.json"
     if ! jq --arg tag "$api_tag" --argjson port "$api_port" --argjson rule "$api_rule" '
@@ -998,11 +1051,17 @@ ensure_api_config() {
           end
         | .routing = ((.routing // {}) as $routing
             | $routing + {rules:([$rule] + [($routing.rules // [])[] |
-                select((.outboundTag != "api") or (((.inboundTag // []) | index($tag)) == null))])})
+                select(((.outboundTag != "api") and (.outboundTag != $tag))
+                    or (((.inboundTag // []) | index($tag)) == null))])})
     ' "$CONFIG_FILE" > "$candidate"; then
         rm -rf "$candidate_dir"
         print_error "启用 Xray 本机 API 配置失败"
         return 1
+    fi
+    if jq -e --slurpfile candidate "$candidate" '. == $candidate[0]' "$CONFIG_FILE" >/dev/null 2>&1; then
+        rm -rf "$candidate_dir"
+        XRAY_API_TAG="$api_tag"
+        return 0
     fi
 
     if ! config_validate_file "$candidate"; then
@@ -2248,7 +2307,7 @@ uninstall_service() {
         print_error "取消 Xray 状态检测失败；已中止卸载"
         return 1
     }
-    rm -f "$WATCHDOG_PAUSED_FILE" "$WATCHDOG_DISABLED_FILE" "$WATCHDOG_COOLDOWN_FILE" "$LOCK_OWNER_FILE"
+    rm -f "$WATCHDOG_PAUSED_FILE" "$WATCHDOG_DISABLED_FILE" "$WATCHDOG_COOLDOWN_FILE" "$WATCHDOG_FAILURE_FILE" "$LOCK_OWNER_FILE"
     case "$SERVICE_MANAGER" in
         systemd)
             rm -f "/etc/systemd/system/$SERVICE_NAME.service"
