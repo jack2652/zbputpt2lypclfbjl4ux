@@ -993,6 +993,7 @@ make_default_config() {
 ensure_api_config() {
     local candidate=""
     local candidate_dir=""
+    local backup=""
     local api_tag=""
     local api_port=""
     local inbound_count=0
@@ -1069,8 +1070,18 @@ ensure_api_config() {
         print_error "启用 Xray 本机 API 后配置校验失败；现有配置未修改"
         return 1
     fi
-    if ! cp -p "$CONFIG_FILE" "$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S)" || \
-        ! chmod 0600 "$candidate" || ! mv -f "$candidate" "$CONFIG_FILE"; then
+    backup=$(mktemp "$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S).XXXXXX") || {
+        rm -rf "$candidate_dir"
+        print_error "创建 Xray 配置备份失败"
+        return 1
+    }
+    if ! cp -p "$CONFIG_FILE" "$backup"; then
+        rm -f "$backup"
+        rm -rf "$candidate_dir"
+        print_error "备份 Xray 配置失败；现有配置未修改"
+        return 1
+    fi
+    if ! chmod 0600 "$candidate" || ! mv -f "$candidate" "$CONFIG_FILE"; then
         rm -rf "$candidate_dir"
         print_error "保存 Xray 本机 API 配置失败"
         return 1
@@ -1103,6 +1114,187 @@ config_test() {
         return 1
     }
     config_validate_file "$CONFIG_FILE"
+}
+
+dns_show_status() {
+    local servers=""
+
+    servers=$(jq -r '(.dns.servers // []) | map(if type == "string" then .
+        else "\(.address):\(.port // 53)" end) | join(", ")' \
+        "$CONFIG_FILE") || return 1
+    if [[ -z "$servers" || "$servers" == "localhost" ]]; then
+        print_info "当前 DNS：系统 DNS（自定义 DNS 未启用）"
+    else
+        print_info "当前 DNS：$servers"
+        print_info "解析范围：$(jq -r '.dns.queryStrategy // "UseIP"' "$CONFIG_FILE")"
+    fi
+}
+
+dns_server_json() {
+    local address="$1"
+    local host=""
+    local port=""
+
+    case "$address" in
+        https://*|https+local://*)
+            [[ "$address" =~ ^https(\+local)?://([a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(:[0-9]+)?/[^[:space:]]+$ ]] || return 1
+            port="${BASH_REMATCH[3]#:}"
+            if [[ -n "$port" ]] && { (( ${#port} > 5 )) || \
+                (( 10#$port < 1 || 10#$port > 65535 )); }; then
+                return 1
+            fi
+            jq -cn --arg address "https+local://${address#*://}" '$address'
+            return 0
+            ;;
+        \[*\]*)
+            [[ "$address" =~ ^\[[0-9a-fA-F:.]+:[0-9a-fA-F:.]+\](:[0-9]+)?$ ]] || return 1
+            host="${address#\[}"
+            host="${host%%]*}"
+            [[ "$address" == *]:* ]] && port="${address##*:}"
+            ;;
+        *)
+            host="${address%%:*}"
+            is_valid_ipv4_address "$host" || return 1
+            if [[ "$address" == *:* ]]; then
+                port="${address#*:}"
+                [[ -n "$port" ]] || return 1
+            fi
+            ;;
+    esac
+    if [[ -n "$port" ]] && { [[ ! "$port" =~ ^[0-9]+$ || ${#port} -gt 5 ]] || \
+        (( 10#$port < 1 || 10#$port > 65535 )); }; then
+        return 1
+    fi
+    jq -cn --arg address "$host" --arg port "${port:-53}" '{address:$address,port:($port | tonumber)}'
+}
+
+dns_configure() {
+    local choice=""
+    local query_choice=""
+    local label=""
+    local servers='[]'
+    local query_strategy="UseIP"
+    local domain_strategy="ForceIP"
+    local input=""
+    local address=""
+    local normalized=""
+    local candidate=""
+    local -a addresses=()
+
+    [[ -x "$XRAY_BIN" && -f "$CONFIG_FILE" ]] || {
+        print_error "请先安装或初始化 Xray"
+        return 1
+    }
+    command -v jq >/dev/null 2>&1 || {
+        print_error "未找到 jq，请先安装或初始化 Xray"
+        return 1
+    }
+    dns_show_status || return 1
+    printf '\nDNS 设置（公共 DNS 使用加密 DoH）：\n'
+    printf '  0. 返回\n'
+    printf '  1. Google\n'
+    printf '  2. Cloudflare\n'
+    printf '  3. Quad9\n'
+    printf '  4. 阿里 DNS\n'
+    printf '  5. 自定义 DNS\n'
+    printf '  6. 取消自定义 DNS，恢复系统 DNS\n'
+    read_prompt -r -p "请选择 [0-6，默认 0]: " choice || return 1
+    case "${choice:-0}" in
+        0) return 0 ;;
+        1)
+            label="Google"
+            servers='["https+local://8.8.8.8/dns-query","https+local://8.8.4.4/dns-query",
+                "https+local://[2001:4860:4860::8888]/dns-query","https+local://[2001:4860:4860::8844]/dns-query"]'
+            ;;
+        2)
+            label="Cloudflare"
+            servers='["https+local://1.1.1.1/dns-query","https+local://1.0.0.1/dns-query",
+                "https+local://[2606:4700:4700::1111]/dns-query","https+local://[2606:4700:4700::1001]/dns-query"]'
+            ;;
+        3)
+            label="Quad9"
+            servers='["https+local://9.9.9.9/dns-query","https+local://149.112.112.112/dns-query",
+                "https+local://[2620:fe::fe]/dns-query","https+local://[2620:fe::9]/dns-query"]'
+            ;;
+        4)
+            label="阿里 DNS"
+            servers='["https+local://223.5.5.5/dns-query","https+local://223.6.6.6/dns-query",
+                "https+local://[2400:3200::1]/dns-query","https+local://[2400:3200:baba::1]/dns-query"]'
+            ;;
+        5)
+            label="自定义 DNS"
+            printf '支持 IPv4、[IPv6]、IP:端口或 https://地址/dns-query，多个地址用空格分隔。\n'
+            read_prompt -r -p "请输入 DNS 地址（直接回车取消）: " input || return 1
+            read -r -a addresses <<< "$input"
+            (( ${#addresses[@]} > 0 )) || return 0
+            for address in "${addresses[@]}"; do
+                normalized=$(dns_server_json "$address") || {
+                    print_error "DNS 地址格式不正确：$address"
+                    return 1
+                }
+                if [[ "$address" =~ ^https(\+local)?://[a-zA-Z] ]]; then
+                    print_warn "DoH 地址使用域名时，首次连接需要解析该域名；使用 IP 地址可避免这一步"
+                fi
+                servers=$(jq -cn --argjson servers "$servers" --argjson server "$normalized" \
+                    '$servers + [$server]') || return 1
+            done
+            ;;
+        6) label="系统 DNS" ;;
+        *) print_error "无效选项"; return 1 ;;
+    esac
+    if [[ "$choice" != "6" ]]; then
+        if ! jq -e 'any(.outbounds[]?; .protocol == "freedom")' "$CONFIG_FILE" >/dev/null; then
+            print_error "配置中未找到 Freedom 直连出站，无法设置目标域名解析"
+            return 1
+        fi
+        printf '\n解析范围：1. IPv4 和 IPv6  2. 仅 IPv4  3. 仅 IPv6\n'
+        read_prompt -r -p "请选择 [1-3，默认 1]: " query_choice || return 1
+        case "${query_choice:-1}" in
+            1) ;;
+            2) query_strategy="UseIPv4"; domain_strategy="ForceIPv4" ;;
+            3) query_strategy="UseIPv6"; domain_strategy="ForceIPv6" ;;
+            *) print_error "无效的解析范围"; return 1 ;;
+        esac
+    fi
+
+    candidate=$(mktemp "$CONFIG_DIR/.dns-config.XXXXXX") || return 1
+    # 仅修改 DNS 和 Freedom 解析策略，入站、API 路由及其他出站字段原样保留。
+    if ! jq --argjson servers "$servers" --arg query "$query_strategy" --arg strategy "$domain_strategy" '
+        if ($servers | length) == 0 then
+            del(.dns)
+            | if (.outbounds | type) == "array" then
+                .outbounds |= map(if .protocol == "freedom" then
+                del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy,
+                    .streamSettings.sockopt.domainStrategy)
+                | if .settings == {} then del(.settings) else . end
+                | if .streamSettings.sockopt == {} then del(.streamSettings.sockopt) else . end
+                | if .streamSettings == {} then del(.streamSettings) else . end
+              else . end)
+              else . end
+        else
+            .dns = ((.dns // {}) + {servers:$servers,queryStrategy:$query,disableCache:false,
+                disableFallback:false,useSystemHosts:false})
+            | .outbounds |= map(if .protocol == "freedom" then
+                del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy)
+                | .streamSettings.sockopt.domainStrategy = $strategy
+              else . end)
+        end
+    ' "$CONFIG_FILE" > "$candidate"; then
+        rm -f "$candidate"
+        print_error "生成 DNS 配置失败"
+        return 1
+    fi
+    if jq -e --slurpfile candidate "$candidate" '. == $candidate[0]' "$CONFIG_FILE" >/dev/null; then
+        rm -f "$candidate"
+        print_info "$label 已配置，无需重复设置"
+        return 0
+    fi
+    if ! commit_config_file "$candidate"; then
+        rm -f "$candidate"
+        return 1
+    fi
+    rm -f "$candidate"
+    print_info "DNS 设置已保存：$label"
 }
 
 prompt_value() {
@@ -1284,18 +1476,23 @@ commit_config_file() {
         return 1
     fi
     if [[ -f "$CONFIG_FILE" ]]; then
-        backup="$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S)"
+        backup=$(mktemp "$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S).XXXXXX") || {
+            rm -rf "$normalized_dir"
+            print_error "创建配置备份失败，未替换现有配置"
+            return 1
+        }
         cp -p "$CONFIG_FILE" "$backup" || {
+            rm -f "$backup"
             rm -rf "$normalized_dir"
             print_error "配置备份失败，未替换现有配置"
             return 1
         }
     fi
-    chmod 0600 "$normalized"
-    mv -f "$normalized" "$CONFIG_FILE" || {
+    if ! chmod 0600 "$normalized" || ! mv -f "$normalized" "$CONFIG_FILE"; then
         rm -rf "$normalized_dir"
+        print_error "配置保存失败，未替换现有配置"
         return 1
-    }
+    fi
     rmdir "$normalized_dir"
     print_info "配置已写入 $CONFIG_FILE"
     if service_is_active; then
@@ -2351,7 +2548,8 @@ run_menu() {
         printf ' 14. 启用 Xray 状态检测\n'
         printf ' 15. 取消 Xray 状态检测\n'
         printf ' 16. 卸载\n'
-        read_prompt -r -p "请输入选项 [0-16]: " choice || return 1
+        printf ' 17. DNS 设置\n'
+        read_prompt -r -p "请输入选项 [0-17]: " choice || return 1
         case "$choice" in
             0) return 0 ;;
             1) acquire_lock menu && configure_service ;;
@@ -2370,6 +2568,7 @@ run_menu() {
             14) acquire_lock menu && watchdog_enable ;;
             15) acquire_lock menu && watchdog_disable ;;
             16) acquire_lock menu && uninstall_service ;;
+            17) acquire_lock menu && detect_platform && dns_configure ;;
             *) print_error "无效选项" ;;
         esac
         release_lock
@@ -2406,13 +2605,14 @@ main() {
         logs) detect_platform && service_logs; status=$? ;;
         enable) detect_platform && service_enable; status=$? ;;
         disable) detect_platform && service_disable; status=$? ;;
+        dns) detect_platform && dns_configure; status=$? ;;
         uninstall) uninstall_service; status=$? ;;
         watchdog-enable|monitor-enable) watchdog_enable; status=$? ;;
         watchdog-disable|monitor-disable) watchdog_disable; status=$? ;;
         watchdog) detect_platform && watchdog_check; status=$? ;;
         watchdog-loop) watchdog_loop; status=$? ;;
         *)
-            printf '用法：%s [install|add|list|delete|test|update|start|stop|restart|status|logs|enable|disable|watchdog-enable|watchdog-disable|uninstall]\n' "$0"
+            printf '用法：%s [install|add|list|delete|test|update|start|stop|restart|status|logs|enable|disable|dns|watchdog-enable|watchdog-disable|uninstall]\n' "$0"
             status=2
             ;;
     esac
