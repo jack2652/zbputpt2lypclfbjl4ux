@@ -24,7 +24,7 @@ WATCHDOG_DEFAULT_INTERVAL=30
 WATCHDOG_FAILURE_LIMIT=3
 XRAY_API_DEFAULT_PORT=62789
 XRAY_API_TAG="r-ui-api"
-API_CONFIG_CHANGED="n"
+API_CONFIG_BACKUP=""
 XRAY_API_ERROR=""
 SCRIPT_URL="https://raw.githubusercontent.com/jack2652/zbputpt2lypclfbjl4ux/main/run.sh"
 SERVICE_MANAGER=""
@@ -147,10 +147,7 @@ download_latest_release() {
     local digest_url=""
     local expected_sha=""
     local actual_sha=""
-    local tmp_dir=""
-    local staged_bin=""
-    local staged_geoip=""
-    local staged_geosite=""
+    local tmp_dir="$1"
     local version=""
 
     arch=$(detect_arch) || return 1
@@ -172,91 +169,38 @@ download_latest_release() {
         return 1
     fi
 
-    tmp_dir=$(mktemp -d) || return 1
     if ! curl -fL --retry 2 --connect-timeout 10 --max-time 180 "$asset_url" -o "$tmp_dir/$asset" || \
         ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$digest_url" -o "$tmp_dir/release.dgst"; then
-        rm -rf "$tmp_dir"
         print_error "下载 Xray 发布包失败"
         return 1
     fi
     expected_sha=$(awk -F'= *' '$1 == "SHA2-256" {print tolower($2); exit}' "$tmp_dir/release.dgst")
     actual_sha=$(sha256sum "$tmp_dir/$asset" | awk '{print tolower($1)}')
     if [[ -z "$expected_sha" || "$expected_sha" != "$actual_sha" ]]; then
-        rm -rf "$tmp_dir"
         print_error "Xray 发布包 SHA-256 校验失败"
         return 1
     fi
-    mkdir -p "$tmp_dir/unpacked"
+    mkdir -p "$tmp_dir/unpacked" || return 1
     if ! unzip -oq "$tmp_dir/$asset" -d "$tmp_dir/unpacked" || [[ ! -f "$tmp_dir/unpacked/xray" ]]; then
-        rm -rf "$tmp_dir"
         print_error "无法解压 Xray 发布包或找不到 xray 可执行文件"
         return 1
     fi
-    chmod 0755 "$tmp_dir/unpacked/xray"
+    chmod 0755 "$tmp_dir/unpacked/xray" || return 1
     if [[ -f "$CONFIG_FILE" ]] && ! (
         cd "$tmp_dir/unpacked" || exit 1
-        ./xray run -test -config "$CONFIG_FILE"
+        ./xray version >/dev/null && ./xray run -test -config "$CONFIG_FILE"
     ); then
-        rm -rf "$tmp_dir"
         print_error "当前配置未通过新版本 Xray 校验；保留已安装版本"
         return 1
     fi
 
-    mkdir -p "$XRAY_HOME" "$CONFIG_DIR" "$LOG_DIR"
-    staged_bin="$XRAY_BIN.new"
-    staged_geoip="$XRAY_HOME/geoip.dat.new"
-    staged_geosite="$XRAY_HOME/geosite.dat.new"
-    install -m 0755 "$tmp_dir/unpacked/xray" "$staged_bin" || {
-        rm -f "$staged_bin"
-        rm -rf "$tmp_dir"
-        return 1
-    }
-    if ! "$staged_bin" version >/dev/null 2>&1; then
-        rm -f "$staged_bin"
-        rm -rf "$tmp_dir"
-        print_error "安装 Xray 二进制失败"
-        return 1
-    fi
-    if [[ -f "$tmp_dir/unpacked/geoip.dat" ]]; then
-        install -m 0644 "$tmp_dir/unpacked/geoip.dat" "$staged_geoip" || {
-            rm -f "$staged_bin" "$staged_geoip" "$staged_geosite"
-            rm -rf "$tmp_dir"
-            return 1
-        }
-    fi
-    if [[ -f "$tmp_dir/unpacked/geosite.dat" ]]; then
-        install -m 0644 "$tmp_dir/unpacked/geosite.dat" "$staged_geosite" || {
-            rm -f "$staged_bin" "$staged_geoip" "$staged_geosite"
-            rm -rf "$tmp_dir"
-            return 1
-        }
-    fi
-    if [[ -f "$staged_geoip" ]] && ! mv -f "$staged_geoip" "$XRAY_HOME/geoip.dat"; then
-        rm -f "$staged_bin" "$staged_geoip" "$staged_geosite"
-        rm -rf "$tmp_dir"
-        return 1
-    fi
-    if [[ -f "$staged_geosite" ]] && ! mv -f "$staged_geosite" "$XRAY_HOME/geosite.dat"; then
-        rm -f "$staged_bin" "$staged_geoip" "$staged_geosite"
-        rm -rf "$tmp_dir"
-        return 1
-    fi
-    if ! mv -f "$staged_bin" "$XRAY_BIN"; then
-        rm -f "$staged_bin"
-        rm -rf "$tmp_dir"
-        print_error "安装 Xray 二进制失败"
-        return 1
-    fi
-    chmod 0750 "$XRAY_HOME"
-    rm -rf "$tmp_dir"
-    print_info "已安装 Xray $version（$arch）"
+    print_info "Xray $version（$arch）已下载并通过预检"
 }
 
-service_install_definition() {
-    mkdir -p "$LOG_DIR"
+render_service_definition() {
     case "$SERVICE_MANAGER" in
         systemd)
-            cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
+            cat <<EOF
 [Unit]
 Description=Standalone Xray Service
 After=network-online.target
@@ -274,10 +218,9 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-            systemctl daemon-reload
             ;;
         openrc)
-            cat > "/etc/init.d/$SERVICE_NAME" <<'EOF'
+            cat <<'EOF'
 #!/sbin/openrc-run
 
 name="Standalone Xray"
@@ -295,10 +238,9 @@ depend() {
     need net
 }
 EOF
-            chmod 0755 "/etc/init.d/$SERVICE_NAME"
             ;;
         sysvinit)
-            cat > "/etc/init.d/$SERVICE_NAME" <<'EOF'
+            cat <<'EOF'
 #!/bin/sh
 
 ### BEGIN INIT INFO
@@ -322,14 +264,11 @@ case "$1" in
             >> "$LOGFILE" 2>&1
         ;;
     stop)
-        start-stop-daemon --stop --retry=TERM/15/KILL/5 --pidfile "$PIDFILE" --exec "$DAEMON"
-        status=$?
+        start-stop-daemon --stop --oknodo --retry=TERM/15/KILL/5 --pidfile "$PIDFILE" --exec "$DAEMON" || exit $?
         rm -f "$PIDFILE"
-        exit "$status"
         ;;
     restart|force-reload)
-        "$0" stop
-        "$0" start
+        "$0" stop && "$0" start
         ;;
     status)
         start-stop-daemon --status --pidfile "$PIDFILE" --exec "$DAEMON"
@@ -341,9 +280,28 @@ case "$1" in
         ;;
 esac
 EOF
-            chmod 0755 "/etc/init.d/$SERVICE_NAME"
             ;;
     esac
+}
+
+service_install_definition() {
+    local target="/etc/init.d/$SERVICE_NAME"
+    local mode=0755
+    local temporary=""
+    if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
+        target="/etc/systemd/system/$SERVICE_NAME.service"
+        mode=0644
+    fi
+    mkdir -p "$LOG_DIR" "$(dirname "$target")" || return 1
+    temporary=$(mktemp "$target.XXXXXX") || return 1
+    if ! render_service_definition > "$temporary" || [[ ! -s "$temporary" ]] ||
+        ! chmod "$mode" "$temporary" || ! mv -fT "$temporary" "$target"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
+        systemctl daemon-reload
+    fi
 }
 
 service_definition_exists() {
@@ -369,7 +327,7 @@ ensure_service_definition() {
 service_manager_command() {
     (
         if [[ "$LOCK_ACQUIRED" == "y" ]]; then
-            exec 9>&- 2>/dev/null
+            exec 9>&-
         fi
         "$@"
     )
@@ -919,11 +877,8 @@ watchdog_enable() {
     mkdir -p "$CONFIG_DIR" "$LOG_DIR" || return 1
     ensure_api_config || return 1
     ensure_service_definition || return 1
-    if service_is_active && [[ "$API_CONFIG_CHANGED" == "y" ]]; then
-        service_restart || {
-            print_error "加载本机 API 配置失败；请检查 Xray 服务日志"
-            return 1
-        }
+    if [[ -n "$API_CONFIG_BACKUP" ]] && service_is_active; then
+        restart_with_config_rollback "$API_CONFIG_BACKUP" || return 1
     fi
     config_test || return 1
     install_manager_script || return 1
@@ -959,35 +914,48 @@ watchdog_disable() {
 }
 
 install_manager_script() {
-    local source_path=""
-    source_path="$BASH_SOURCE"
+    local source_path="${BASH_SOURCE[0]:-}"
+    local temporary=""
+
     if [[ -f "$source_path" && "$source_path" != /dev/* ]]; then
-        source_path=$(readlink -f "$source_path" 2>/dev/null || true)
-        if [[ -n "$source_path" && -f "$source_path" ]]; then
-            if [[ "$source_path" != "$MANAGER_BIN" ]]; then
-                install -m 0755 "$source_path" "$MANAGER_BIN"
-            fi
-            return 0
+        if [[ "$source_path" -ef "$MANAGER_BIN" ]]; then
+            [[ -x "$MANAGER_BIN" ]] || chmod 0755 "$MANAGER_BIN"
+            return $?
         fi
+    else
+        source_path=""
     fi
-    curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 "$SCRIPT_URL" -o "$MANAGER_BIN" || {
-        print_warn "管理脚本未能保存到 $MANAGER_BIN；当前安装仍可通过重新下载脚本管理"
-        return 0
-    }
-    chmod 0755 "$MANAGER_BIN"
+    mkdir -p "$(dirname "$MANAGER_BIN")" || return 1
+    temporary=$(mktemp "$MANAGER_BIN.XXXXXX") || return 1
+    if [[ -n "$source_path" ]]; then
+        cp "$source_path" "$temporary"
+    else
+        curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 "$SCRIPT_URL" -o "$temporary"
+    fi
+    if [[ $? != 0 || ! -s "$temporary" ]] || ! bash -n "$temporary" ||
+        ! chmod 0755 "$temporary" || ! mv -fT "$temporary" "$MANAGER_BIN"; then
+        rm -f "$temporary"
+        print_error "管理脚本更新失败，未替换 $MANAGER_BIN"
+        return 1
+    fi
 }
 
 make_default_config() {
-    mkdir -p "$CONFIG_DIR" "$LOG_DIR"
-    jq -n --arg error "$LOG_DIR/error.log" --arg tag "$XRAY_API_TAG" \
+    local temporary=""
+    mkdir -p "$CONFIG_DIR" "$LOG_DIR" || return 1
+    temporary=$(mktemp "$CONFIG_DIR/.default.XXXXXX") || return 1
+    if ! jq -n --arg error "$LOG_DIR/error.log" --arg tag "$XRAY_API_TAG" \
         --argjson port "$XRAY_API_DEFAULT_PORT" \
         '{log:{access:"none",error:$error,loglevel:"warning"},
           api:{tag:$tag,services:["StatsService"]},
           inbounds:[{tag:$tag,listen:"127.0.0.1",port:$port,protocol:"dokodemo-door",settings:{address:"127.0.0.1"}}],
           outbounds:[{protocol:"freedom",tag:"direct"}],
           routing:{rules:[{type:"field",inboundTag:[$tag],outboundTag:$tag}]}}' \
-        > "$CONFIG_FILE"
-    chmod 0600 "$CONFIG_FILE"
+        > "$temporary" || ! mv -fT "$temporary" "$CONFIG_FILE"; then
+        rm -f "$temporary"
+        print_error "创建初始配置失败"
+        return 1
+    fi
 }
 
 ensure_api_config() {
@@ -1001,8 +969,8 @@ ensure_api_config() {
     local api_rule=''
     local port=0
 
-    API_CONFIG_CHANGED="n"
-    [[ -f "$CONFIG_FILE" ]] || make_default_config
+    API_CONFIG_BACKUP=""
+    [[ -f "$CONFIG_FILE" ]] || make_default_config || return 1
     api_tag=$(jq -r '.api.tag // "r-ui-api"' "$CONFIG_FILE") || return 1
     [[ -n "$api_tag" && "$api_tag" != "null" ]] || api_tag="r-ui-api"
     inbound_count=$(jq --arg tag "$api_tag" '[.inbounds[]? | select(.tag == $tag)] | length' "$CONFIG_FILE") || return 1
@@ -1013,11 +981,12 @@ ensure_api_config() {
     if (( inbound_count == 1 )); then
         inbound_protocol=$(jq -r --arg tag "$api_tag" '.inbounds[] | select(.tag == $tag) | .protocol' "$CONFIG_FILE")
         api_port=$(jq -r --arg tag "$api_tag" '.inbounds[] | select(.tag == $tag) | .port' "$CONFIG_FILE")
-        if [[ "$inbound_protocol" != "dokodemo-door" || ! "$api_port" =~ ^[0-9]+$ ]] || \
-            (( api_port < 1 || api_port > 65535 )); then
+        if [[ "$inbound_protocol" != "dokodemo-door" || ! "$api_port" =~ ^[0-9]{1,5}$ ]] || \
+            (( 10#$api_port < 1 || 10#$api_port > 65535 )); then
             print_error "Xray API 入站 $api_tag 必须是有效端口的 dokodemo-door"
             return 1
         fi
+        api_port=$((10#$api_port))
     else
         for ((port = XRAY_API_DEFAULT_PORT; port <= XRAY_API_DEFAULT_PORT + 100; port++)); do
             if ! jq -e --argjson port "$port" \
@@ -1088,13 +1057,13 @@ ensure_api_config() {
     fi
     rm -rf "$candidate_dir"
     XRAY_API_TAG="$api_tag"
-    API_CONFIG_CHANGED="y"
+    API_CONFIG_BACKUP="$backup"
     print_info "Xray 本机 Stats API 已配置为 127.0.0.1:$api_port"
 }
 
 config_validate_file() {
     local file="$1"
-    if ! jq -e . "$file" >/dev/null 2>&1; then
+    if ! jq -se 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1; then
         print_error "JSON 格式无效"
         return 1
     fi
@@ -1461,12 +1430,32 @@ release_lock() {
     fi
 }
 
+restart_with_config_rollback() {
+    local backup="$1"
+    local rollback_tmp=""
+
+    # 服务管理器可能在进程真正运行前返回，复查一次以发现启动后立即退出。
+    if service_restart && sleep 1 && service_is_active; then
+        print_info "Xray 服务已重启"
+        return 0
+    fi
+    print_error "新配置启动失败，正在恢复上一份配置"
+    rollback_tmp=$(mktemp "$CONFIG_DIR/.rollback.XXXXXX") || return 1
+    if [[ -n "$backup" ]] && cp -p "$backup" "$rollback_tmp" &&
+        mv -fT "$rollback_tmp" "$CONFIG_FILE" && service_restart && sleep 1 && service_is_active; then
+        print_warn "已恢复上一份配置并重新启动服务"
+    else
+        rm -f "$rollback_tmp"
+        print_error "恢复配置或重新启动服务失败，请检查日志"
+    fi
+    return 1
+}
+
 commit_config_file() {
     local candidate="$1"
     local normalized_dir=""
     local normalized=""
     local backup=""
-    local rollback_tmp=""
 
     normalized_dir=$(mktemp -d "$CONFIG_DIR/.validate.XXXXXX") || return 1
     normalized="$normalized_dir/config.json"
@@ -1497,19 +1486,7 @@ commit_config_file() {
     print_info "配置已写入 $CONFIG_FILE"
     if service_is_active; then
         if prompt_yesno "配置已更新，立即重启服务吗？" "y"; then
-            if ! service_restart; then
-                print_error "新配置启动失败，正在恢复上一份配置"
-                rollback_tmp=$(mktemp "$CONFIG_DIR/.rollback.XXXXXX") || return 1
-                if [[ -n "$backup" ]] && cp -p "$backup" "$rollback_tmp" && \
-                    mv -f "$rollback_tmp" "$CONFIG_FILE" && service_restart; then
-                    print_warn "已恢复上一份配置并重新启动服务"
-                else
-                    rm -f "$rollback_tmp"
-                    print_error "恢复配置或重新启动服务失败，请检查日志"
-                fi
-                return 1
-            fi
-            print_info "Xray 服务已重启"
+            restart_with_config_rollback "$backup" || return 1
         else
             if [[ "$PROMPT_ERROR" == "1" ]]; then
                 print_warn "配置已保存，但无法读取确认输入；服务尚未重启"
@@ -1958,7 +1935,7 @@ build_inbound() {
         print_error "端口必须是 1 到 65535 之间的整数"
         return 1
     fi
-    if jq -e --argjson port "$port" 'any(.inbounds[]?; .port == $port)' "$CONFIG_FILE" >/dev/null; then
+    if jq -e --argjson port "$port" 'any(.inbounds[]?; (.port | tonumber?) == $port)' "$CONFIG_FILE" >/dev/null; then
         print_error "该端口已在独立 Xray 配置中使用"
         return 1
     fi
@@ -1966,6 +1943,10 @@ build_inbound() {
     listen="$REPLY"
     prompt_value "入站标签" "$PROTOCOL-$port" || return 1
     tag="$REPLY"
+    if jq -e --arg tag "$tag" '(.api.tag // "r-ui-api") == $tag or any(.inbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null; then
+        print_error "入站标签已被使用，请选择其他标签"
+        return 1
+    fi
 
     CLIENT_FLOW=""
     if [[ "$PROTOCOL" == "vless" && "$NETWORK" == "tcp" && "$SECURITY" != "none" ]]; then
@@ -2284,7 +2265,7 @@ add_inbound() {
         print_error "请先安装 Xray"
         return 1
     }
-    [[ -f "$CONFIG_FILE" ]] || make_default_config
+    [[ -f "$CONFIG_FILE" ]] || make_default_config || return 1
     TRANSPORT_JSON='{}'
     NEW_INBOUND_JSON=""
     CLIENT_FLOW=""
@@ -2385,103 +2366,114 @@ delete_inbound() {
     cleanup_unreferenced_tls_files
 }
 
-configure_service() {
-    local was_active="n"
-
-    detect_platform || return 1
-    install_dependencies || {
-        print_error "安装系统依赖失败"
-        return 1
-    }
-    mkdir -p "$XRAY_HOME" "$CONFIG_DIR" "$LOG_DIR"
-    [[ -f "$CONFIG_FILE" ]] || make_default_config
-    if service_is_active; then
-        was_active="y"
-        service_stop || {
-            print_error "停止现有独立 Xray 服务失败"
-            return 1
-        }
-    fi
-    download_latest_release || {
-        [[ "$was_active" == "y" ]] && service_start
-        return 1
-    }
-    ensure_api_config || {
-        [[ "$was_active" == "y" ]] && service_start
-        return 1
-    }
-    if ! config_test; then
-        print_error "当前配置未通过 Xray 校验；没有启动服务"
-        [[ "$was_active" == "y" ]] && service_start
-        return 1
-    fi
-    if [[ "$(jq --arg tag "$XRAY_API_TAG" '[.inbounds[]? | select(.tag != $tag)] | length' "$CONFIG_FILE")" == "0" ]]; then
+initialize_xray_service() {
+    local inbound_count=""
+    inbound_count=$(jq --arg tag "$XRAY_API_TAG" '[.inbounds[]? | select(.tag != $tag)] | length' "$CONFIG_FILE") || return 1
+    if [[ "$inbound_count" == "0" ]]; then
         if prompt_yesno "当前没有入站配置，现在运行交互式配置吗？" "y"; then
-            if ! add_inbound; then
-                [[ "$was_active" == "y" ]] && service_start
-                return 1
-            fi
+            add_inbound || return 1
         elif [[ "$PROMPT_ERROR" == "1" ]]; then
             print_error "无法读取交互输入，已取消安装"
-            [[ "$was_active" == "y" ]] && service_start
             return 1
         fi
     fi
-    service_install_definition || return 1
-    service_enable || return 1
-    install_manager_script || return 1
-    service_start || {
-        print_error "服务启动失败；请执行 logs 查看错误"
-        return 1
-    }
-    watchdog_install "$WATCHDOG_DEFAULT_INTERVAL" || {
-        print_error "Xray 已启动，但每 30 秒 API 健康检测未能配置"
-        return 1
-    }
-    print_info "Xray 服务已启动并设置为开机启动"
+    ensure_service_definition
 }
 
-update_xray() {
+activate_xray_release() {
+    local stage="$1"
+    local action="$2"
     local was_active="n"
+    local file=""
+    local restored=1
+    local -a files=()
+    local -a replaced=()
+
+    [[ -x "$stage/unpacked/xray" ]] || return 1
+    # 同一文件系统用硬链接暂存旧版本，替换过程只移动新文件。
+    for file in geoip.dat geosite.dat xray; do
+        [[ -f "$stage/unpacked/$file" ]] || continue
+        files+=("$file")
+        if [[ -f "$XRAY_HOME/$file" ]]; then
+            ln "$XRAY_HOME/$file" "$stage/$file.old" 2>/dev/null ||
+                cp -p "$XRAY_HOME/$file" "$stage/$file.old" || return 1
+        fi
+        if [[ "$file" != "xray" ]]; then
+            chmod 0644 "$stage/unpacked/$file" || return 1
+        fi
+    done
+    cp -p "$CONFIG_FILE" "$stage/config.old" || return 1
+    if service_is_active; then
+        was_active="y"
+        service_stop || return 1
+    fi
+    for file in "${files[@]}"; do
+        mv -fT "$stage/unpacked/$file" "$XRAY_HOME/$file" || break
+        replaced+=("$file")
+    done
+    if (( ${#replaced[@]} == ${#files[@]} )) && ensure_api_config && config_test &&
+        { [[ "$action" == "update" ]] || initialize_xray_service; }; then
+        if [[ "$action" == "update" && "$was_active" == "n" ]]; then
+            install_manager_script && return 0
+        elif service_start && sleep 1 && service_is_active &&
+            install_manager_script && { [[ "$action" == "update" ]] || service_enable; }; then
+            return 0
+        elif ! service_stop && service_is_active; then
+            print_error "无法停止新服务，暂不替换运行中的文件"
+            return 2
+        fi
+    fi
+
+    print_error "新版本未能应用，正在恢复 Xray 文件和配置"
+    for file in "${replaced[@]}"; do
+        if [[ -f "$stage/$file.old" ]]; then
+            mv -fT "$stage/$file.old" "$XRAY_HOME/$file" || restored=0
+        else
+            rm -f "$XRAY_HOME/$file" || restored=0
+        fi
+    done
+    if ! cmp -s "$stage/config.old" "$CONFIG_FILE"; then
+        mv -fT "$stage/config.old" "$CONFIG_FILE" || restored=0
+    fi
+    if [[ "$was_active" == "y" && "$restored" == 1 ]]; then
+        service_start && sleep 1 && service_is_active || restored=0
+    fi
+    (( restored )) || return 2
+    return 1
+}
+
+install_xray_release() {
+    local action="$1"
+    local stage=""
+    local status=0
 
     detect_platform || return 1
-    if [[ ! -x "$XRAY_BIN" || ! -f "$CONFIG_FILE" ]]; then
+    if [[ "$action" == "update" && ( ! -x "$XRAY_BIN" || ! -f "$CONFIG_FILE" ) ]]; then
         print_error "独立 Xray 尚未安装；请先执行 install"
         return 1
     fi
     install_dependencies || return 1
-    if service_is_active; then
-        was_active="y"
-        service_stop || {
-            print_error "停止服务失败，未更新 Xray"
-            return 1
-        }
-    fi
-    download_latest_release || {
-        [[ "$was_active" == "y" ]] && service_start
-        return 1
-    }
-    ensure_api_config || {
-        [[ "$was_active" == "y" ]] && service_start
-        return 1
-    }
-    if ! config_test; then
-        print_error "新版本配置校验失败；请检查配置和日志"
-        [[ "$was_active" == "y" ]] && service_start
+    mkdir -p "$XRAY_HOME" "$CONFIG_DIR" "$LOG_DIR" || return 1
+    chmod 0750 "$XRAY_HOME" || return 1
+    [[ -f "$CONFIG_FILE" ]] || make_default_config || return 1
+
+    stage=$(mktemp -d "$XRAY_HOME/.release.XXXXXX") || return 1
+    if ! download_latest_release "$stage"; then
+        rm -rf "$stage"
         return 1
     fi
-    install_manager_script || return 1
-    if [[ "$was_active" == "y" ]]; then
-        service_start || {
-            print_error "Xray 更新完成，但服务启动失败"
-            return 1
-        }
+    activate_xray_release "$stage" "$action" || status=$?
+    if (( status == 2 )); then
+        print_error "恢复未完成，请检查服务和保留的目录 $stage"
+        return 1
     fi
+    rm -rf "$stage"
+    (( status == 0 )) || return 1
     watchdog_install || {
-        print_error "Xray 已更新，但 API 健康检测未能配置"
+        print_error "Xray 已安装，但 API 健康检测未能配置"
         return 1
     }
-    print_info "Xray 已更新到最新版"
+    print_info "独立 Xray 安装或更新完成"
 }
 
 uninstall_service() {
@@ -2552,12 +2544,12 @@ run_menu() {
         read_prompt -r -p "请输入选项 [0-17]: " choice || return 1
         case "$choice" in
             0) return 0 ;;
-            1) acquire_lock menu && configure_service ;;
+            1) acquire_lock menu && install_xray_release install ;;
             2) acquire_lock menu && detect_platform && add_inbound ;;
             3) list_inbounds ;;
             4) acquire_lock menu && detect_platform && delete_inbound ;;
             5) config_test ;;
-            6) acquire_lock menu && update_xray ;;
+            6) acquire_lock menu && install_xray_release update ;;
             7) acquire_lock menu && detect_platform && service_start ;;
             8) acquire_lock menu && detect_platform && service_stop ;;
             9) acquire_lock menu && detect_platform && service_restart ;;
@@ -2592,12 +2584,11 @@ main() {
             ;;
     esac
     case "$1" in
-        install) configure_service; status=$? ;;
+        install|update) install_xray_release "$1"; status=$? ;;
         add|configure) detect_platform && add_inbound; status=$? ;;
         list) list_inbounds; status=$? ;;
         delete) detect_platform && delete_inbound; status=$? ;;
         test|check) config_test; status=$? ;;
-        update) update_xray; status=$? ;;
         start) detect_platform && service_start; status=$? ;;
         stop) detect_platform && service_stop; status=$? ;;
         restart) detect_platform && service_restart; status=$? ;;

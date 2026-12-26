@@ -197,25 +197,17 @@ version_at_least() {
         { (( 10#${actual_major} == 10#${required_major} && 10#${actual_minor} == 10#${required_minor} && 10#${actual_patch} >= 10#${required_patch} )); }
 }
 
-install_asset() {
+stage_asset() {
     local asset_name="$1"
     local target_path="$2"
-    local temp_path="${target_path}.tmp.$$"
 
-    mkdir -p "$(dirname "${target_path}")"
-    rm -f "${temp_path}"
     if [[ -f "${script_dir}/${asset_name}" ]]; then
-        cp "${script_dir}/${asset_name}" "${temp_path}"
+        cp "${script_dir}/${asset_name}" "$target_path" || return 1
     else
         curl -fL --retry 3 --proto '=https' --tlsv1.2 \
-            -o "${temp_path}" "${repo_raw_base}/${asset_name}"
+            -o "$target_path" "${repo_raw_base}/${asset_name}" || return 1
     fi
-
-    if [[ $? -ne 0 || ! -s "${temp_path}" ]]; then
-        rm -f "${temp_path}"
-        return 1
-    fi
-    mv -f "${temp_path}" "${target_path}"
+    [[ -s "$target_path" ]]
 }
 
 service_stop() {
@@ -314,8 +306,7 @@ service_enable() {
     if [[ "${service_manager}" == "openrc" ]]; then
         rc-update add x-ui default
     elif [[ "${service_manager}" == "systemd" ]]; then
-        systemctl daemon-reload
-        systemctl enable x-ui.service
+        systemctl daemon-reload && systemctl enable x-ui.service
     else
         update-rc.d x-ui defaults
     fi
@@ -325,25 +316,9 @@ service_start() {
     if [[ "${service_manager}" == "openrc" ]]; then
         rc-service x-ui start
     elif [[ "${service_manager}" == "systemd" ]]; then
-        systemctl daemon-reload
-        systemctl start x-ui.service
+        systemctl daemon-reload && systemctl start x-ui.service
     else
         service x-ui start
-    fi
-}
-
-install_service_definition() {
-    if [[ "${service_manager}" == "openrc" ]]; then
-        install_asset "ui.rc" /etc/init.d/x-ui || return 1
-        chmod +x /etc/init.d/x-ui
-    elif [[ "${service_manager}" == "systemd" ]]; then
-        mkdir -p /etc/systemd/system
-        install_asset "ui.service" /etc/systemd/system/x-ui.service || return 1
-        chmod 644 /etc/systemd/system/x-ui.service
-        systemctl daemon-reload
-    else
-        install_asset "ui.init" /etc/init.d/x-ui || return 1
-        chmod +x /etc/init.d/x-ui
     fi
 }
 
@@ -353,14 +328,16 @@ config_after_install() {
     local existing_webBasePath
     local existing_port
     local server_ip
+    local settings=""
 
-    existing_username=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'username: .+' | awk '{print $2}')
-    existing_password=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'password: .+' | awk '{print $2}')
-    existing_webBasePath=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    existing_port=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
-    server_ip=$(curl -fsSL --max-time 10 https://api.ipify.org 2>/dev/null || echo "服务器地址")
+    settings=$(/usr/local/x-ui/x-ui setting -show true) || return 1
+    existing_username=$(awk -F 'username: ' 'NF > 1 {print $2; exit}' <<< "$settings")
+    existing_password=$(awk -F 'password: ' 'NF > 1 {print $2; exit}' <<< "$settings")
+    existing_webBasePath=$(awk -F 'webBasePath: ' 'NF > 1 {print $2; exit}' <<< "$settings")
+    existing_port=$(awk -F 'port: ' 'NF > 1 {print $2; exit}' <<< "$settings")
 
     if [[ ${#existing_webBasePath} -lt 4 ]]; then
+        server_ip=$(curl -fsSL --max-time 10 https://api.ipify.org 2>/dev/null || echo "服务器地址")
         if [[ "${existing_username}" == "admin" && "${existing_password}" == "admin" ]]; then
             local config_webBasePath
             local config_username
@@ -374,16 +351,17 @@ config_after_install() {
             read -r -p "您是否需要自定义面板端口? (如果不需要自定义, 系统将随机生成端口) [y/n]: " config_confirm
             if [[ "${config_confirm}" == "y" || "${config_confirm}" == "Y" ]]; then
                 read -r -p "请输入面板自定义端口: " config_port
-                if ! [[ "${config_port}" =~ ^[0-9]+$ ]] || (( config_port < 1 || config_port > 65535 )); then
+                if [[ ! "$config_port" =~ ^[0-9]{1,5}$ ]] || (( 10#$config_port < 1 || 10#$config_port > 65535 )); then
                     echo -e "${red}端口无效，请输入 1-65535 之间的数字${plain}"
-                    exit 1
+                    return 1
                 fi
+                config_port=$((10#$config_port))
             else
                 config_port=$(shuf -i 1024-62000 -n 1)
             fi
 
             /usr/local/x-ui/x-ui setting -username "${config_username}" -password "${config_password}" \
-                -port "${config_port}" -webBasePath "${config_webBasePath}"
+                -port "${config_port}" -webBasePath "${config_webBasePath}" || return 1
             echo -e "这是全新安装, 出于安全考虑, 会生成随机登录信息:"
             echo -e "###############################################"
             echo -e "${green}用户名: ${config_username}${plain}"
@@ -396,7 +374,7 @@ config_after_install() {
             local config_webBasePath
             config_webBasePath=$(gen_random_string 15)
             echo -e "${yellow}面板路径缺失或太短, 正在生成一个新的...${plain}"
-            /usr/local/x-ui/x-ui setting -webBasePath "${config_webBasePath}"
+            /usr/local/x-ui/x-ui setting -webBasePath "${config_webBasePath}" || return 1
             echo -e "${green}新的面板路径: ${config_webBasePath}${plain}"
             echo -e "${green}访问面板URL: http://${server_ip}:${existing_port}/${config_webBasePath}${plain}"
         fi
@@ -407,7 +385,7 @@ config_after_install() {
         config_password=$(gen_random_string 10)
 
         echo -e "${yellow}检测到默认用户名和密码, 需要安全更新...${plain}"
-        /usr/local/x-ui/x-ui setting -username "${config_username}" -password "${config_password}"
+        /usr/local/x-ui/x-ui setting -username "${config_username}" -password "${config_password}" || return 1
         echo -e "生成新的随机登录用户名和密码:"
         echo -e "###############################################"
         echo -e "${green}用户名: ${config_username}${plain}"
@@ -482,6 +460,92 @@ setup_xray_watchdog() {
     echo -e "${green}Xray API 每 30 秒健康检测配置完成${plain}"
 }
 
+deploy_panel() {
+    local stage="$1"
+    local xray_binary="$2"
+    local unit="/etc/init.d/x-ui"
+    local template="ui.init"
+    local mode=0755
+    local was_running=0
+    local restored=1
+    local path=""
+    local -a replaced=()
+
+    case "$service_manager" in
+        openrc) template="ui.rc" ;;
+        systemd)
+            template="ui.service"
+            unit="/etc/systemd/system/x-ui.service"
+            mode=0644
+            ;;
+    esac
+
+    # 停服前完成下载和检查。旧程序目录保留到新服务启动成功。
+    if ! mkdir -p "$(dirname "$unit")" || ! mkdir "$stage/previous" ||
+        ! stage_asset ui.sh "$stage/menu" || ! bash -n "$stage/menu" ||
+        ! stage_asset "$template" "$stage/unit" ||
+        ! chmod "$mode" "$stage/unit" || ! chmod 0755 "$stage/menu" "$stage/x-ui/x-ui" "$stage/x-ui/bin/$xray_binary"; then
+        echo -e "${red}准备管理脚本或服务文件失败，未替换现有版本${plain}"
+        return 1
+    fi
+    for path in /usr/bin/x-ui "$unit"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            cp -a --parents "$path" "$stage/previous" || return 1
+        fi
+    done
+
+    installer_xui_is_running && was_running=1
+    service_stop
+    if installer_xui_is_running; then
+        echo -e "${red}x-ui 主进程停止失败，已中止更新${plain}"
+        return 1
+    fi
+    if ! stop_installed_xray_processes; then
+        return 1
+    fi
+    if [[ -e /usr/local/x-ui || -L /usr/local/x-ui ]]; then
+        if ! mv -T /usr/local/x-ui "$stage/previous/panel"; then
+            (( was_running )) && service_start
+            return 1
+        fi
+    fi
+
+    export XRAY_VMESS_AEAD_FORCED="false"
+    if mv -T "$stage/x-ui" /usr/local/x-ui &&
+        replaced+=(/usr/bin/x-ui) && mv -fT "$stage/menu" /usr/bin/x-ui &&
+        replaced+=("$unit") && mv -fT "$stage/unit" "$unit" &&
+        config_after_install && service_start && sleep 1 && installer_xui_is_running && service_enable; then
+        return 0
+    fi
+
+    echo -e "${red}部署失败，正在恢复之前的程序和服务文件${plain}"
+    if [[ ! -e "$stage/x-ui" ]]; then
+        service_stop
+        if installer_xui_is_running || ! stop_installed_xray_processes ||
+            ! mv -T /usr/local/x-ui "$stage/x-ui"; then
+            return 2
+        fi
+    fi
+    if [[ -e "$stage/previous/panel" || -L "$stage/previous/panel" ]]; then
+        mv -T "$stage/previous/panel" /usr/local/x-ui || restored=0
+    fi
+    for path in "${replaced[@]}"; do
+        if [[ -e "$stage/previous$path" || -L "$stage/previous$path" ]]; then
+            mv -fT "$stage/previous$path" "$path" || restored=0
+        else
+            rm -f "$path" || restored=0
+        fi
+    done
+    if [[ "$service_manager" == "systemd" ]]; then
+        systemctl daemon-reload || restored=0
+    fi
+    if (( was_running && restored )); then
+        service_start && sleep 1 && installer_xui_is_running || restored=0
+    fi
+    (( restored )) || return 2
+    return 1
+}
+
 install_x_ui() {
     local arch=""
     local download_url=""
@@ -546,7 +610,10 @@ install_x_ui() {
     fi
 
     if [[ -d "${staging_dir}/x-ui/app" ]]; then
-        cp -a "${staging_dir}/x-ui/app/." "${staging_dir}/x-ui/"
+        if ! cp -a "${staging_dir}/x-ui/app/." "${staging_dir}/x-ui/"; then
+            rm -rf "${staging_dir}"
+            exit 1
+        fi
         rm -rf "${staging_dir}/x-ui/app" "${staging_dir}/x-ui/DockerEntrypoint.sh"
     fi
 
@@ -585,42 +652,20 @@ install_x_ui() {
         acquired_install_lock=1
     fi
 
-    service_stop
-    if installer_xui_is_running; then
-        echo -e "${red}x-ui 主进程停止失败，已中止更新以避免替换运行中的程序${plain}"
-        rm -rf "${staging_dir}"
+    local deploy_status=0
+    deploy_panel "$staging_dir" "$xray_binary" || deploy_status=$?
+    if (( deploy_status == 2 )); then
+        echo -e "${red}未能完整恢复，请检查服务及保留的目录 $staging_dir${plain}"
         exit 1
     fi
-    if ! stop_installed_xray_processes; then
-        rm -rf "${staging_dir}"
+    rm -rf "$staging_dir"
+    if (( deploy_status != 0 )); then
+        echo -e "${red}x-ui 安装或更新失败${plain}"
         exit 1
     fi
-    if [[ -e /usr/local/x-ui ]]; then
-        echo -e "${yellow}停止并替换旧版本...${plain}"
-        rm -rf /usr/local/x-ui
-    fi
-    mv "${staging_dir}/x-ui" /usr/local/x-ui
-    rm -rf "${staging_dir}"
 
-    chmod +x /usr/local/x-ui/x-ui "/usr/local/x-ui/bin/${xray_binary}"
-    install_asset "ui.sh" /usr/bin/x-ui || {
-        echo -e "${red}安装 x-ui 管理脚本失败${plain}"
-        exit 1
-    }
-    chmod +x /usr/bin/x-ui
-    if ! install_service_definition; then
-        echo -e "${red}安装服务定义失败${plain}"
-        exit 1
-    fi
-    config_after_install
-    export XRAY_VMESS_AEAD_FORCED="false"
     fail2ban-client -x start >/dev/null 2>&1 || true
     rm -f /run/x-ui-xray-watchdog.paused
-    rm -f /run/x-ui-xray-watchdog.cooldown
-    if ! service_enable || ! service_start; then
-        echo -e "${red}注册或启动 x-ui 服务失败${plain}"
-        exit 1
-    fi
     date +%s > /run/x-ui-xray-watchdog.cooldown 2>/dev/null || true
     setup_xray_watchdog
 

@@ -11,9 +11,8 @@ distro=""
 service_manager=""
 service_file=""
 maintenance_lock_file="/run/x-ui-xray-watchdog.lock"
-maintenance_lock_owner_file="/run/x-ui-xray-watchdog.lock.owner"
 maintenance_request_dir="/run/x-ui-maintenance-requests"
-maintenance_lock_release_timeout=1
+maintenance_lock_release_timeout=10
 watchdog_paused_file="/run/x-ui-xray-watchdog.paused"
 watchdog_cooldown_file="/run/x-ui-xray-watchdog.cooldown"
 watchdog_loop_lock_file="/run/x-ui-xray-watchdog-loop.lock"
@@ -43,10 +42,6 @@ with_maintenance_lock() {
     local process_start=""
     local request_marker=""
     local owner_operation="${1:-maintenance}"
-    local owner_file_tmp=""
-    local recorded_pid=""
-    local recorded_start=""
-    local recorded_operation=""
 
     if (( maintenance_lock_depth > 0 )) || [[ "${previous_lock_state}" == "1" ]]; then
         "$@"
@@ -83,29 +78,15 @@ with_maintenance_lock() {
             LOGD "人工维护操作正在使用维护锁，跳过本轮 Xray 自动检测"
             return 0
         fi
-        if ! maintenance_preempt_lock_holder; then
-            rm -f "${request_marker}"
-            exec {lock_fd}>&-
-            return 1
-        fi
+        # 保留请求标记，让巡检主动让出锁，避免中断正在替换文件的其他维护操作。
         if ! "${flock_bin}" -w "${maintenance_lock_release_timeout}" -x "${lock_fd}"; then
             rm -f "${request_marker}"
             exec {lock_fd}>&-
-            LOGE "已终止原维护进程，但 ${maintenance_lock_release_timeout} 秒内未能取得维护锁"
+            LOGE "其他维护操作仍在进行，请稍后重试"
             return 1
         fi
     fi
     rm -f "${request_marker}"
-
-    owner_file_tmp="${maintenance_lock_owner_file}.${BASHPID}"
-    if ! printf '%s %s %s\n' "${BASHPID}" "${process_start}" "${owner_operation}" > "${owner_file_tmp}" || \
-        ! mv -f "${owner_file_tmp}" "${maintenance_lock_owner_file}"; then
-        rm -f "${owner_file_tmp}"
-        "${flock_bin}" -u "${lock_fd}" || true
-        exec {lock_fd}>&-
-        LOGE "无法记录 x-ui 维护锁持有者信息，操作已取消"
-        return 1
-    fi
 
     maintenance_lock_depth=1
     export XUI_MAINTENANCE_LOCK_HELD=1
@@ -116,144 +97,9 @@ with_maintenance_lock() {
     else
         unset XUI_MAINTENANCE_LOCK_HELD
     fi
-    if [[ -r "${maintenance_lock_owner_file}" ]]; then
-        read -r recorded_pid recorded_start recorded_operation < "${maintenance_lock_owner_file}"
-        if [[ "${recorded_pid}" == "${BASHPID}" && "${recorded_start}" == "${process_start}" ]]; then
-            rm -f "${maintenance_lock_owner_file}"
-        fi
-    fi
     "${flock_bin}" -u "${lock_fd}" || true
     exec {lock_fd}>&-
     return "${status}"
-}
-
-maintenance_lock_find_processes() {
-    local owner_pid=""
-    local owner_start=""
-    local owner_operation=""
-    local actual_start=""
-    local stat_output=""
-    local device_number=""
-    local inode=""
-    local device_major=""
-    local device_minor=""
-    local target_device_inode=""
-    local lock_line=""
-    local lock_fields=()
-    local lock_type_index=0
-    local lock_pid_index=0
-    local lock_device_index=0
-    local lock_pid=""
-    local lock_device_inode=""
-    local -A seen_pids=()
-
-    if [[ -r "${maintenance_lock_owner_file}" ]]; then
-        read -r owner_pid owner_start owner_operation < "${maintenance_lock_owner_file}"
-        if [[ "${owner_pid}" =~ ^[1-9][0-9]*$ && "${owner_start}" =~ ^[0-9]+$ ]]; then
-            actual_start=$(process_start_time "${owner_pid}" || true)
-            if [[ "${actual_start}" == "${owner_start}" && "${owner_pid}" != "${BASHPID}" ]]; then
-                printf '%s %s\n' "${owner_pid}" "${owner_start}"
-                seen_pids["${owner_pid}"]=1
-            fi
-        fi
-    fi
-
-    [[ -r /proc/locks ]] || return 0
-    stat_output=$(stat -c '%d %i' "${maintenance_lock_file}" 2>/dev/null) || return 0
-    read -r device_number inode <<< "${stat_output}"
-    [[ "${device_number}" =~ ^[0-9]+$ && "${inode}" =~ ^[0-9]+$ ]] || return 0
-    device_major=$(( ((device_number >> 8) & 0xfff) | ((device_number >> 32) & ~0xfff) ))
-    device_minor=$(( (device_number & 0xff) | ((device_number >> 12) & 0xffffff00) ))
-    printf -v target_device_inode '%02x:%02x:%s' "${device_major}" "${device_minor}" "${inode}"
-
-    while IFS= read -r lock_line; do
-        read -r -a lock_fields <<< "${lock_line}"
-        lock_type_index=1
-        if [[ "${lock_fields[1]:-}" == "->" ]]; then
-            lock_type_index=2
-        fi
-        [[ "${lock_fields[${lock_type_index}]:-}" == "FLOCK" ]] || continue
-        lock_pid_index=$((lock_type_index + 3))
-        lock_device_index=$((lock_type_index + 4))
-        lock_pid="${lock_fields[${lock_pid_index}]:-}"
-        lock_device_inode="${lock_fields[${lock_device_index}]:-}"
-        [[ "${lock_device_inode}" == "${target_device_inode}" && "${lock_pid}" =~ ^[1-9][0-9]*$ ]] || continue
-        [[ "${lock_pid}" != "${BASHPID}" && -z "${seen_pids[${lock_pid}]:-}" ]] || continue
-        actual_start=$(process_start_time "${lock_pid}" || true)
-        [[ "${actual_start}" =~ ^[0-9]+$ ]] || continue
-        printf '%s %s\n' "${lock_pid}" "${actual_start}"
-        seen_pids["${lock_pid}"]=1
-    done < /proc/locks
-}
-
-maintenance_kill_process_tree() {
-    local pid="$1"
-    local expected_start="${2:-}"
-    local actual_start=""
-    local children=()
-    local child=""
-    local child_start=""
-
-    [[ "${pid}" =~ ^[1-9][0-9]*$ && "${pid}" != "${BASHPID}" ]] || return 1
-    actual_start=$(process_start_time "${pid}" || true)
-    [[ "${actual_start}" =~ ^[0-9]+$ ]] || return 0
-    if [[ -n "${expected_start}" && "${actual_start}" != "${expected_start}" ]]; then
-        return 0
-    fi
-    expected_start="${actual_start}"
-
-    if [[ -r "/proc/${pid}/task/${pid}/children" ]]; then
-        read -r -a children < "/proc/${pid}/task/${pid}/children"
-        for child in "${children[@]}"; do
-            child_start=$(process_start_time "${child}" || true)
-            [[ "${child_start}" =~ ^[0-9]+$ ]] || continue
-            maintenance_kill_process_tree "${child}" "${child_start}" || true
-        done
-    fi
-
-    actual_start=$(process_start_time "${pid}" || true)
-    [[ "${actual_start}" == "${expected_start}" ]] || return 0
-    kill -KILL "${pid}" 2>/dev/null || return 1
-}
-
-maintenance_preempt_lock_holder() {
-    local holder_pid=""
-    local holder_start=""
-    local owner_pid=""
-    local owner_start=""
-    local owner_operation="未知操作"
-    local actual_start=""
-    local killed_count=0
-    local holder=""
-    local -a holders=()
-
-    if [[ -r "${maintenance_lock_owner_file}" ]]; then
-        read -r owner_pid owner_start owner_operation < "${maintenance_lock_owner_file}"
-        actual_start=$(process_start_time "${owner_pid}" || true)
-        if [[ ! "${owner_pid}" =~ ^[1-9][0-9]*$ || "${actual_start}" != "${owner_start}" ]]; then
-            owner_operation="旧版维护操作"
-        fi
-    fi
-    [[ -n "${owner_operation}" ]] || owner_operation="未知操作"
-    mapfile -t holders < <(maintenance_lock_find_processes)
-    if [[ ${#holders[@]} -eq 0 ]]; then
-        LOGE "维护锁被占用，但无法准确识别持有者，拒绝盲目结束进程"
-        return 1
-    fi
-
-    LOGI "手动维护操作优先：强制结束占用维护锁的 ${owner_operation} 进程"
-    for holder in "${holders[@]}"; do
-        read -r holder_pid holder_start <<< "${holder}"
-        [[ "${holder_pid}" =~ ^[1-9][0-9]*$ && "${holder_start}" =~ ^[0-9]+$ ]] || continue
-        if maintenance_kill_process_tree "${holder_pid}" "${holder_start}"; then
-            killed_count=$((killed_count + 1))
-        fi
-    done
-    if (( killed_count == 0 )); then
-        LOGE "未能结束维护锁持有进程，当前操作已取消"
-        return 1
-    fi
-    return 0
 }
 
 process_start_time() {
@@ -716,23 +562,33 @@ before_show_menu() {
     show_menu
 }
 
-run_installer() {
-    local installer_url="${repo_raw_base}/install.sh"
-    if [[ $# -gt 0 ]]; then
-        bash <(curl -fsSL --retry 3 --proto '=https' --tlsv1.2 "${installer_url}") "$1"
-    else
-        bash <(curl -fsSL --retry 3 --proto '=https' --tlsv1.2 "${installer_url}")
+download_script() {
+    local source_name="$1"
+    local target="$2"
+    if ! curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$target" "${repo_raw_base}/$source_name" ||
+        [[ ! -s "$target" ]] || ! bash -n "$target"; then
+        LOGE "$source_name 下载失败或脚本内容无效"
+        return 1
     fi
 }
 
-install() {
-    if with_maintenance_lock run_installer; then
-        if [[ $# == 0 ]]; then
-            start
-        else
-            start 0
-        fi
+run_installer() {
+    local work_dir=""
+    local status=0
+    work_dir=$(mktemp -d) || return 1
+    if download_script install.sh "$work_dir/install.sh"; then
+        bash "$work_dir/install.sh" "$@" || status=$?
+    else
+        status=1
     fi
+    rm -f "$work_dir/install.sh"
+    rmdir "$work_dir"
+    return "$status"
+}
+
+install() {
+    with_maintenance_lock run_installer || return 1
+    start "$@"
 }
 
 update() {
@@ -744,8 +600,9 @@ update() {
         fi
         return 0
     fi
-    if with_maintenance_lock run_installer; then
-        LOGI "更新完成, 面板已自动重启"
+    with_maintenance_lock run_installer || return 1
+    LOGI "更新完成, 面板已自动重启"
+    if [[ $# == 0 ]]; then
         before_show_menu
     fi
 }
@@ -771,8 +628,13 @@ update_menu() {
 }
 
 update_menu_locked() {
-    curl -fL --retry 3 --proto '=https' --tlsv1.2 -o /usr/bin/x-ui "${repo_raw_base}/ui.sh" || return 1
-    chmod +x /usr/bin/x-ui
+    local temporary=""
+    temporary=$(mktemp /usr/bin/.x-ui.XXXXXX) || return 1
+    if ! download_script ui.sh "$temporary" || ! chmod 0755 "$temporary" ||
+        ! mv -fT "$temporary" /usr/bin/x-ui; then
+        rm -f "$temporary"
+        return 1
+    fi
 
     local cron_file=""
     if [[ "${distro}" == "alpine" ]]; then
@@ -1018,10 +880,11 @@ set_port() {
     if [[ -z "${port}" ]]; then
         LOGD "已取消"
         before_show_menu
-    elif ! [[ "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    elif [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
         LOGE "端口必须是 1-65535 之间的数字"
         before_show_menu
     else
+        port=$((10#$port))
         confirm "立即重启面板以应用新端口吗?" "y" && restart_after=1
         with_maintenance_lock set_port_locked "${port}" "${restart_after}" || return 1
         if [[ $# == 0 ]]; then
@@ -1266,19 +1129,6 @@ enable_bbr() {
       sysctl -p
       echo "BBR 已启用！"
 	fi
-}
-
-update_shell() {
-    curl -fL --retry 3 --proto '=https' --tlsv1.2 -o /usr/bin/x-ui "${repo_raw_base}/ui.sh"
-    if [[ $? != 0 ]]; then
-        echo ""
-        LOGE "下载脚本失败, 请检查机器是否可以连接Github"
-        before_show_menu
-    else
-        chmod +x /usr/bin/x-ui
-        LOGI "升级脚本成功, 请重新运行脚本" 
-        before_show_menu
-    fi
 }
 
 # 0: running, 1: not running, 2: not installed

@@ -21,8 +21,12 @@ if [ ! -x "${DAEMON}" ]; then
     exit 5
 fi
 
+is_running() {
+    start-stop-daemon --status --pidfile "${PIDFILE}" --exec "${DAEMON}"
+}
+
 start_service() {
-    if [ -f "${PIDFILE}" ] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
+    if is_running; then
         return 0
     fi
     rm -f "${PIDFILE}"
@@ -34,10 +38,8 @@ stop_service() {
     if [ ! -f "${PIDFILE}" ]; then
         return 0
     fi
-    start-stop-daemon --stop --retry=TERM/30/KILL/5 --pidfile "${PIDFILE}" --exec "${DAEMON}"
-    status=$?
+    start-stop-daemon --stop --oknodo --retry=TERM/30/KILL/5 --pidfile "${PIDFILE}" --exec "${DAEMON}" || return $?
     rm -f "${PIDFILE}"
-    return "${status}"
 }
 
 case "$1" in
@@ -48,16 +50,13 @@ case "$1" in
         stop_service
         ;;
     restart|force-reload)
-        stop_service
-        start_service
+        stop_service && start_service
         ;;
     reload)
-        if [ -f "${PIDFILE}" ]; then
-            kill -USR1 "$(cat "${PIDFILE}")"
-        fi
+        start-stop-daemon --stop --signal USR1 --pidfile "${PIDFILE}" --exec "${DAEMON}"
         ;;
     status)
-        if [ -f "${PIDFILE}" ] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
+        if is_running; then
             echo "x-ui is running"
             exit 0
         fi

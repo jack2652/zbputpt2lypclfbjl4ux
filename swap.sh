@@ -119,7 +119,7 @@ ensure_environment() {
 
     container_type=$(detect_container_type)
 
-    [[ -f /etc/fstab ]] || touch /etc/fstab
+    [[ -f /etc/fstab ]] || touch /etc/fstab || exit 1
 }
 
 ensure_swap_tools() {
@@ -207,7 +207,7 @@ get_disk_free_mb() {
     while [[ ! -d "${target_dir}" && "${target_dir}" != "/" ]]; do
         target_dir=$(dirname "${target_dir}")
     done
-    df -kP "${target_dir}" | awk 'NR == 2 {print int(($4 + 1023) / 1024)}'
+    df -kP "${target_dir}" | awk 'NR == 2 {print int($4 / 1024)}'
 }
 
 detect_managed_swap_file() {
@@ -241,6 +241,11 @@ validate_managed_swap_file() {
 
     if [[ "${managed_swap_file}" =~ ^/dev/ ]]; then
         LOGE "当前脚本仅支持基于文件的 swap，不支持直接管理 /dev 下的分区型 swap"
+        exit 1
+    fi
+
+    if [[ "$managed_swap_file" =~ [[:space:]] || "$managed_swap_file" == *\\* ]]; then
+        LOGE "当前脚本无法处理带空白或转义字符的 swap 路径"
         exit 1
     fi
 
@@ -291,35 +296,17 @@ show_swap_change_status() {
 }
 
 parse_size_to_mb() {
-    local raw_input="${1}"
-    local normalized=""
+    local raw_input="${1^^}"
     local value=""
-    local unit=""
 
-    normalized=$(echo "${raw_input}" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')
-    if [[ -z "${normalized}" ]]; then
-        return 1
-    fi
-
-    if [[ "${normalized}" =~ ^[0-9]+$ ]]; then
-        value="${normalized}"
-        unit="M"
-    elif [[ "${normalized}" =~ ^([0-9]+)(M|MB|G|GB)$ ]]; then
-        value="${BASH_REMATCH[1]}"
-        unit="${BASH_REMATCH[2]}"
-    else
-        return 1
-    fi
-
-    if (( value <= 0 )); then
-        return 1
-    fi
-
-    case "${unit}" in
-        G | GB) echo $((value * 1024)) ;;
-        M | MB) echo "${value}" ;;
-        *) return 1 ;;
+    # 去掉前导零后按十进制换算，限制位数以免 Bash 算术溢出。
+    [[ "$raw_input" =~ ^[[:space:]]*0*([1-9][0-9]{0,12})[[:space:]]*([MG]B?)?[[:space:]]*$ ]] || return 1
+    value=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+        G|GB) value=$((value * 1024)) ;;
     esac
+    (( value <= 9223372036854775807 / 1048576 )) || return 1
+    printf '%s\n' "$value"
 }
 
 show_status_summary() {
@@ -397,17 +384,20 @@ show_current_swap() {
     pause_return
 }
 
-rewrite_fstab_swap_entry() {
-    local keep_entry="$1"
+persist_swap_entry() {
+    local fstab=""
     local temp_file=""
 
-    temp_file=$(mktemp)
-    awk -v target="${managed_swap_file}" '($1 != target || $3 != "swap") {print}' /etc/fstab > "${temp_file}"
-    if [[ "${keep_entry}" == "yes" ]]; then
-        printf "%s none swap sw 0 0\n" "${managed_swap_file}" >> "${temp_file}"
+    # 已有条目可能包含优先级等自定义选项，调整大小时无需改写。
+    is_swap_persistent && return 0
+    fstab=$(readlink -f /etc/fstab) || return 1
+    temp_file=$(mktemp "$fstab.XXXXXX") || return 1
+    if ! cp -p "$fstab" "$temp_file" ||
+        ! awk -v target="$managed_swap_file" '{print} END {print target " none swap sw 0 0"}' "$fstab" > "$temp_file" ||
+        ! mv -f "$temp_file" "$fstab"; then
+        rm -f "$temp_file"
+        return 1
     fi
-    cat "${temp_file}" > /etc/fstab
-    rm -f "${temp_file}"
 }
 
 create_swap_file() {
@@ -517,6 +507,7 @@ apply_target_swap_size() {
     local swapon_error_message=""
     local backup_file=""
     local had_active_swap=0
+    local disk_free_mb=""
 
     restore_swap_backup() {
         rm -f "${managed_swap_file}"
@@ -531,6 +522,13 @@ apply_target_swap_size() {
 
     if (( target_mb <= 0 )); then
         LOGE "目标大小必须大于 0"
+        return 1
+    fi
+
+    # 备份仅改名，不会释放空间。扩容、缩容都要能同时容纳新旧文件。
+    disk_free_mb=$(get_disk_free_mb)
+    if [[ ! "$disk_free_mb" =~ ^[0-9]+$ ]] || (( disk_free_mb < target_mb + disk_reserve_mb )); then
+        LOGE "临时空间不足或无法读取，调整时需容纳完整的新文件并预留 $(format_mb "$disk_reserve_mb")"
         return 1
     fi
 
@@ -559,40 +557,40 @@ apply_target_swap_size() {
         return 1
     fi
 
-    swapon_stderr_file=$(mktemp)
-    swapon "${managed_swap_file}" 2> "${swapon_stderr_file}" || {
-        swapon_error_message=$(read_error_message "${swapon_stderr_file}")
-        if is_holes_error_message "${swapon_error_message}"; then
-            LOGD "检测到 ${managed_swap_file} 存在 holes，正在自动改用 dd 重建并重试..."
-            rm -f "${swapon_stderr_file}"
-            if ! prepare_swap_file "${target_mb}" "dd"; then
-                restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
-                return 1
-            fi
-
-            swapon_stderr_file=$(mktemp)
-            swapon "${managed_swap_file}" 2> "${swapon_stderr_file}" || {
-                handle_swapon_failure "${swapon_stderr_file}" "脚本已自动改用 dd 重建后再次尝试，但仍然失败"
-                rm -f "${swapon_stderr_file}"
-                restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
-                return 1
-            }
-            rm -f "${swapon_stderr_file}"
-            rewrite_fstab_swap_entry "yes"
-            [[ -n "${backup_file}" ]] && rm -f "${backup_file}"
-            LOGI "已将 ${managed_swap_file} 调整为 $(format_mb "${target_mb}")，并自动改用 dd 方式启用成功，重启后仍然生效"
-            return 0
-        fi
-
-        handle_swapon_failure "${swapon_stderr_file}"
-        rm -f "${swapon_stderr_file}"
+    swapon_stderr_file=$(mktemp) || {
         restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
         return 1
     }
-    rm -f "${swapon_stderr_file}"
+    if ! swapon "${managed_swap_file}" 2> "$swapon_stderr_file"; then
+        swapon_error_message=$(read_error_message "$swapon_stderr_file")
+        if ! is_holes_error_message "$swapon_error_message"; then
+            handle_swapon_failure "$swapon_stderr_file"
+            rm -f "$swapon_stderr_file"
+            restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
+            return 1
+        fi
 
-    rewrite_fstab_swap_entry "yes"
-    [[ -n "${backup_file}" ]] && rm -f "${backup_file}"
+        LOGD "检测到 ${managed_swap_file} 存在 holes，正在自动改用 dd 重建并重试..."
+        if ! prepare_swap_file "$target_mb" dd ||
+            ! swapon "$managed_swap_file" 2> "$swapon_stderr_file"; then
+            handle_swapon_failure "$swapon_stderr_file" "改用 dd 重建后仍无法启用"
+            rm -f "$swapon_stderr_file"
+            restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
+            return 1
+        fi
+    fi
+    rm -f "$swapon_stderr_file"
+
+    if ! persist_swap_entry; then
+        LOGE "写入 /etc/fstab 失败，正在撤销本次调整"
+        if ! swapoff "$managed_swap_file"; then
+            LOGE "新 swap 仍在使用，无法回退。请检查当前状态，原文件备份为 ${backup_file:-无}"
+            return 1
+        fi
+        restore_swap_backup || LOGE "恢复原有 swap 文件失败，请立即检查当前 Swap 状态"
+        return 1
+    fi
+    [[ -n "$backup_file" ]] && rm -f "$backup_file"
     LOGI "已将 ${managed_swap_file} 调整为 $(format_mb "${target_mb}")，重启后仍然生效"
     return 0
 }
@@ -742,7 +740,7 @@ reduce_swap() {
     echo -e "目标大小: $(format_mb "${target_mb}")"
     echo -e "本次减少: $(format_mb "${reduce_mb}")"
     echo -e "重启后生效: 是"
-    read -r -p "请再次输入目标大小以确认缩容, 例如 $(format_mb "${target_mb}"): " confirm_input
+    read -r -p "请再次输入目标大小以确认缩容, 例如 ${target_mb}M: " confirm_input
 
     confirm_target_mb=$(parse_size_to_mb "${confirm_input}") || {
         LOGE "确认值格式不正确, 已取消本次缩容"
@@ -771,7 +769,7 @@ show_menu() {
 "
         show_status_summary
         echo
-        read -r -p "请输入选项[1-4]: " menu_choice
+        read -r -p "请输入选项[1-4]: " menu_choice || return 1
 
         case "${menu_choice}" in
             1) show_current_swap ;;
